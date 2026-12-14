@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use delta_kernel::snapshot::SnapshotHintError;
 use delta_kernel::{Error, KernelError, KernelResult};
@@ -251,6 +252,42 @@ impl<T: ExternEngine + ?Sized> AllocateError for &T {
     }
 }
 
+/// Holds the allocator source across the operation body and resolves it only on error.
+///
+/// A raw table pointer must be valid for a read when allocating an error. The callbacks and
+/// their context must satisfy [`ErrorAllocators`]'s requirements.
+pub(crate) struct FfiAllocator<Source>(pub(crate) Source);
+
+impl<Source: AllocateError> AllocateError for FfiAllocator<Source> {
+    unsafe fn allocate_error(&self, error: Error) -> *mut c_void {
+        unsafe { self.0.allocate_error(error) }
+    }
+
+    unsafe fn allocate_kernel_error(&self, error: KernelError) -> *mut c_void {
+        unsafe { self.0.allocate_kernel_error(error) }
+    }
+}
+
+impl AllocateError for FfiAllocator<*const ErrorAllocators> {
+    unsafe fn allocate_error(&self, error: Error) -> *mut c_void {
+        unsafe { self.0.read().allocate_error(error) }
+    }
+
+    unsafe fn allocate_kernel_error(&self, error: KernelError) -> *mut c_void {
+        unsafe { self.0.read().allocate_kernel_error(error) }
+    }
+}
+
+impl<Engine: ExternEngine + ?Sized> AllocateError for FfiAllocator<Arc<Engine>> {
+    unsafe fn allocate_error(&self, error: Error) -> *mut c_void {
+        unsafe { self.0.error_allocator().allocate_error(error) }
+    }
+
+    unsafe fn allocate_kernel_error(&self, error: KernelError) -> *mut c_void {
+        unsafe { self.0.error_allocator().allocate_kernel_error(error) }
+    }
+}
+
 /// Converts [`KernelResult`] or [`delta_kernel::Result`] to an FFI result.
 ///
 /// Only errors invoke the allocator.
@@ -259,7 +296,7 @@ pub(crate) trait IntoExternResult<T> {
     ///
     /// # Safety
     ///
-    /// `alloc` must satisfy [`ErrorAllocators`]'s callback and context requirements.
+    /// `alloc` must satisfy the safety requirements of its [`AllocateError`] implementation.
     unsafe fn into_extern_result(self, alloc: &dyn AllocateError) -> ExternResult<T>;
 }
 
